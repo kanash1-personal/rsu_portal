@@ -1,11 +1,21 @@
 // lib/services/database_service.dart
 //
-// Local SQLite database for RSU Student Portal.
-// Stores: courses, assignments, calendar_events, notifications, student_profile
-// Uses sqflite — works fully offline, no internet required.
+// Cloud Firestore data layer for RSU Student Portal.
+// Top-level collections mirror the old SQLite tables, and every document has
+// a `uid` field naming the student it belongs to:
+//
+//   profiles/{uid}              student profile (doc id = uid)
+//   courses/{id}                uid, code, name, instructor, ...
+//   assignments/{id}            uid, course_id, name, weight, score, total
+//   calendar_events/{id}        uid, title, course_code, time, date, type
+//   notifications/{id}          uid, title, body, ..., is_read, created_at
+//
+// Who may read/write what is enforced server-side by firestore.rules.
+// Queries only use equality filters (sorting happens in Dart), so no custom
+// Firestore indexes are needed. Firestore also caches data on the device,
+// so the app keeps working offline and syncs when it reconnects.
 
-import 'package:sqflite/sqflite.dart';
-import 'package:path/path.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/models.dart';
 
 class DatabaseService {
@@ -13,380 +23,200 @@ class DatabaseService {
   factory DatabaseService() => _instance;
   DatabaseService._internal();
 
-  static Database? _db;
+  final FirebaseFirestore _fs = FirebaseFirestore.instance;
 
-  Future<Database> get database async {
-    if (_db != null) return _db!;
-    _db = await _initDatabase();
-    return _db!;
-  }
+  CollectionReference<Map<String, dynamic>> get _profiles => _fs.collection('profiles');
+  CollectionReference<Map<String, dynamic>> get _courses => _fs.collection('courses');
+  CollectionReference<Map<String, dynamic>> get _assignments => _fs.collection('assignments');
+  CollectionReference<Map<String, dynamic>> get _events => _fs.collection('calendar_events');
+  CollectionReference<Map<String, dynamic>> get _notifs => _fs.collection('notifications');
 
-  // ─── Init & Schema ────────────────────────────────────────────────────────
-
-  Future<Database> _initDatabase() async {
-    final dbPath = await getDatabasesPath();
-    final path = join(dbPath, 'rsu_portal.db');
-
-    return await openDatabase(
-      path,
-      version: 1,
-      onCreate: _onCreate,
-    );
-  }
-
-  Future<void> _onCreate(Database db, int version) async {
-    // Student profile table
-    await db.execute('''
-      CREATE TABLE student_profile (
-        uid         TEXT PRIMARY KEY,
-        name        TEXT NOT NULL,
-        email       TEXT NOT NULL,
-        student_id  TEXT,
-        major       TEXT,
-        year        TEXT,
-        phone       TEXT,
-        address     TEXT,
-        enroll_status TEXT,
-        start_date  TEXT,
-        graduation  TEXT,
-        gpa         REAL DEFAULT 0.0
-      )
-    ''');
-
-    // Courses table
-    await db.execute('''
-      CREATE TABLE courses (
-        id          TEXT PRIMARY KEY,
-        uid         TEXT NOT NULL,
-        code        TEXT NOT NULL,
-        name        TEXT NOT NULL,
-        instructor  TEXT,
-        time        TEXT,
-        location    TEXT,
-        days        TEXT,
-        credits     INTEGER DEFAULT 3,
-        color_hex   TEXT DEFAULT '#4F8EF7'
-      )
-    ''');
-
-    // Assignments table (linked to courses)
-    await db.execute('''
-      CREATE TABLE assignments (
-        id          TEXT PRIMARY KEY,
-        course_id   TEXT NOT NULL,
-        uid         TEXT NOT NULL,
-        name        TEXT NOT NULL,
-        weight      REAL DEFAULT 0.0,
-        score       INTEGER DEFAULT 0,
-        total       INTEGER DEFAULT 100,
-        FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
-      )
-    ''');
-
-    // Calendar events table
-    await db.execute('''
-      CREATE TABLE calendar_events (
-        id          TEXT PRIMARY KEY,
-        uid         TEXT NOT NULL,
-        title       TEXT NOT NULL,
-        course_code TEXT DEFAULT '',
-        time        TEXT DEFAULT '',
-        date        INTEGER NOT NULL,
-        type        TEXT DEFAULT 'event'
-      )
-    ''');
-
-    // Notifications table
-    await db.execute('''
-      CREATE TABLE notifications (
-        id          TEXT PRIMARY KEY,
-        uid         TEXT NOT NULL,
-        title       TEXT NOT NULL,
-        body        TEXT NOT NULL,
-        time_ago    TEXT,
-        type        TEXT DEFAULT 'info',
-        action_label TEXT DEFAULT '',
-        is_read     INTEGER DEFAULT 0,
-        created_at  INTEGER
-      )
-    ''');
-
-    // Seed default data for first run (will be tied to uid on login)
-  }
+  /// Document IDs are global in Firestore, so new docs get the owner's uid as
+  /// a prefix — two students creating a record in the same millisecond can't
+  /// collide. IDs that already carry the prefix are left alone.
+  static String _ownedId(String uid, String id) =>
+      id.startsWith('${uid}_') ? id : '${uid}_$id';
 
   // ─── Student Profile ──────────────────────────────────────────────────────
 
   Future<StudentProfile?> getProfile(String uid) async {
-    final db = await database;
-    final rows = await db.query('student_profile',
-        where: 'uid = ?', whereArgs: [uid], limit: 1);
-    if (rows.isEmpty) return null;
-    return _profileFromRow(rows.first);
+    final doc = await _profiles.doc(uid).get();
+    if (!doc.exists) return null;
+    return _profileFromDoc(doc.id, doc.data()!);
   }
 
   Future<void> upsertProfile(StudentProfile p) async {
-    final db = await database;
-    await db.insert(
-      'student_profile',
-      {
-        'uid': p.uid, 'name': p.name, 'email': p.email,
-        'student_id': p.studentId, 'major': p.major, 'year': p.year,
-        'phone': p.phone, 'address': p.address,
-        'enroll_status': p.enrollmentStatus, 'start_date': p.startDate,
-        'graduation': p.expectedGraduation, 'gpa': p.gpa,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _profiles.doc(p.uid).set({
+      'uid': p.uid, 'name': p.name, 'email': p.email,
+      'student_id': p.studentId, 'major': p.major, 'year': p.year,
+      'phone': p.phone, 'address': p.address,
+      'enroll_status': p.enrollmentStatus, 'start_date': p.startDate,
+      'graduation': p.expectedGraduation, 'gpa': p.gpa,
+    });
   }
 
   Future<void> updateProfileField(String uid, Map<String, dynamic> fields) async {
-    final db = await database;
-    // Map model field names → column names
-    final colMap = {
-      'name': 'name', 'email': 'email', 'phone': 'phone',
-      'address': 'address', 'gpa': 'gpa',
+    // Only these profile fields may be patched by the student themselves.
+    const allowed = {'name', 'email', 'phone', 'address', 'gpa'};
+    final updates = {
+      for (final e in fields.entries)
+        if (allowed.contains(e.key)) e.key: e.value,
     };
-    final updates = <String, dynamic>{};
-    for (final key in fields.keys) {
-      final col = colMap[key];
-      if (col != null) updates[col] = fields[key];
-    }
-    if (updates.isNotEmpty) {
-      await db.update('student_profile', updates,
-          where: 'uid = ?', whereArgs: [uid]);
-    }
+    if (updates.isNotEmpty) await _profiles.doc(uid).update(updates);
   }
 
   // ─── Courses ──────────────────────────────────────────────────────────────
 
   Future<List<Course>> getCourses(String uid) async {
-    final db = await database;
-    final rows = await db.query('courses',
-        where: 'uid = ?', whereArgs: [uid], orderBy: 'code ASC');
-    final courses = rows.map(_courseFromRow).toList();
-    // Load assignments for each course
-    for (final course in courses) {
-      course.assignments = await getAssignments(uid, course.id);
+    final courseSnap = await _courses.where('uid', isEqualTo: uid).get();
+    final assignSnap = await _assignments.where('uid', isEqualTo: uid).get();
+
+    final byCourse = <String, List<Assignment>>{};
+    for (final d in assignSnap.docs) {
+      byCourse.putIfAbsent(d.data()['course_id'] as String, () => [])
+          .add(_assignmentFromDoc(d.id, d.data()));
+    }
+
+    final courses = courseSnap.docs.map((d) => _courseFromDoc(d.id, d.data())).toList()
+      ..sort((a, b) => a.code.compareTo(b.code));
+    for (final c in courses) {
+      c.assignments = (byCourse[c.id] ?? [])..sort((a, b) => a.name.compareTo(b.name));
     }
     return courses;
   }
 
-  Future<Course?> getCourse(String uid, String courseId) async {
-    final db = await database;
-    final rows = await db.query('courses',
-        where: 'uid = ? AND id = ?', whereArgs: [uid, courseId], limit: 1);
-    if (rows.isEmpty) return null;
-    final course = _courseFromRow(rows.first);
-    course.assignments = await getAssignments(uid, courseId);
-    return course;
-  }
-
   Future<void> insertCourse(String uid, Course course) async {
-    final db = await database;
-    await db.insert(
-      'courses',
-      {
-        'id': course.id, 'uid': uid, 'code': course.code,
-        'name': course.name, 'instructor': course.instructor,
-        'time': course.time, 'location': course.location,
-        'days': course.days, 'credits': course.credits,
-        'color_hex': course.colorHex,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _courses.doc(_ownedId(uid, course.id)).set({'uid': uid, ..._courseFields(course)});
   }
 
   Future<void> updateCourse(String uid, Course course) async {
-    final db = await database;
-    await db.update(
-      'courses',
-      {
-        'code': course.code, 'name': course.name,
-        'instructor': course.instructor, 'time': course.time,
-        'location': course.location, 'days': course.days,
-        'credits': course.credits, 'color_hex': course.colorHex,
-      },
-      where: 'id = ? AND uid = ?',
-      whereArgs: [course.id, uid],
-    );
+    await _courses.doc(course.id).update(_courseFields(course));
   }
 
   Future<void> deleteCourse(String uid, String courseId) async {
-    final db = await database;
-    // Cascade deletes assignments too
-    await db.delete('assignments',
-        where: 'course_id = ? AND uid = ?', whereArgs: [courseId, uid]);
-    await db.delete('courses',
-        where: 'id = ? AND uid = ?', whereArgs: [courseId, uid]);
+    final snap = await _assignments
+        .where('uid', isEqualTo: uid)
+        .where('course_id', isEqualTo: courseId)
+        .get();
+    final batch = _fs.batch();
+    for (final d in snap.docs) {
+      batch.delete(d.reference);
+    }
+    batch.delete(_courses.doc(courseId));
+    await batch.commit();
   }
 
   // ─── Assignments ──────────────────────────────────────────────────────────
 
   Future<List<Assignment>> getAssignments(String uid, String courseId) async {
-    final db = await database;
-    final rows = await db.query('assignments',
-        where: 'course_id = ? AND uid = ?',
-        whereArgs: [courseId, uid],
-        orderBy: 'name ASC');
-    return rows.map(_assignmentFromRow).toList();
+    final snap = await _assignments
+        .where('uid', isEqualTo: uid)
+        .where('course_id', isEqualTo: courseId)
+        .get();
+    return snap.docs.map((d) => _assignmentFromDoc(d.id, d.data())).toList()
+      ..sort((a, b) => a.name.compareTo(b.name));
   }
 
-  Future<void> insertAssignment(
-      String uid, String courseId, Assignment a) async {
-    final db = await database;
-    await db.insert(
-      'assignments',
-      {
-        'id': a.id, 'course_id': courseId, 'uid': uid,
-        'name': a.name, 'weight': a.weight,
-        'score': a.score, 'total': a.total,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+  Future<void> insertAssignment(String uid, String courseId, Assignment a) async {
+    await _assignments.doc(_ownedId(uid, a.id)).set({
+      'uid': uid, 'course_id': courseId,
+      'name': a.name, 'weight': a.weight, 'score': a.score, 'total': a.total,
+    });
   }
 
-  Future<void> updateAssignment(
-      String uid, String courseId, Assignment a) async {
-    final db = await database;
-    await db.update(
-      'assignments',
-      {
-        'name': a.name, 'weight': a.weight,
-        'score': a.score, 'total': a.total,
-      },
-      where: 'id = ? AND course_id = ? AND uid = ?',
-      whereArgs: [a.id, courseId, uid],
-    );
+  Future<void> updateAssignment(String uid, String courseId, Assignment a) async {
+    await _assignments.doc(a.id).update({
+      'name': a.name, 'weight': a.weight, 'score': a.score, 'total': a.total,
+    });
   }
 
-  Future<void> deleteAssignment(
-      String uid, String courseId, String assignmentId) async {
-    final db = await database;
-    await db.delete('assignments',
-        where: 'id = ? AND course_id = ? AND uid = ?',
-        whereArgs: [assignmentId, courseId, uid]);
+  Future<void> deleteAssignment(String uid, String courseId, String assignmentId) async {
+    await _assignments.doc(assignmentId).delete();
   }
 
   // ─── Calendar Events ──────────────────────────────────────────────────────
 
   Future<List<CalendarEvent>> getCalendarEvents(String uid) async {
-    final db = await database;
-    final rows = await db.query('calendar_events',
-        where: 'uid = ?', whereArgs: [uid], orderBy: 'date ASC');
-    return rows.map(_eventFromRow).toList();
+    final snap = await _events.where('uid', isEqualTo: uid).get();
+    return snap.docs.map((d) => _eventFromDoc(d.id, d.data())).toList()
+      ..sort((a, b) => a.date.compareTo(b.date));
   }
 
   Future<void> insertCalendarEvent(String uid, CalendarEvent e) async {
-    final db = await database;
-    await db.insert(
-      'calendar_events',
-      {
-        'id': e.id, 'uid': uid, 'title': e.title,
-        'course_code': e.courseCode, 'time': e.time,
-        'date': e.date.millisecondsSinceEpoch,
-        'type': _eventTypeStr(e.type),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _events.doc(_ownedId(uid, e.id)).set({'uid': uid, ..._eventFields(e)});
   }
 
   Future<void> updateCalendarEvent(String uid, CalendarEvent e) async {
-    final db = await database;
-    await db.update(
-      'calendar_events',
-      {
-        'title': e.title, 'course_code': e.courseCode, 'time': e.time,
-        'date': e.date.millisecondsSinceEpoch, 'type': _eventTypeStr(e.type),
-      },
-      where: 'id = ? AND uid = ?',
-      whereArgs: [e.id, uid],
-    );
+    await _events.doc(e.id).update(_eventFields(e));
   }
 
   Future<void> deleteCalendarEvent(String uid, String eventId) async {
-    final db = await database;
-    await db.delete('calendar_events',
-        where: 'id = ? AND uid = ?', whereArgs: [eventId, uid]);
+    await _events.doc(eventId).delete();
   }
 
   // ─── Notifications ────────────────────────────────────────────────────────
 
   Future<List<AppNotification>> getNotifications(String uid) async {
-    final db = await database;
-    final rows = await db.query('notifications',
-        where: 'uid = ?', whereArgs: [uid], orderBy: 'created_at DESC');
-    return rows.map(_notifFromRow).toList();
+    final snap = await _notifs.where('uid', isEqualTo: uid).get();
+    final docs = snap.docs.toList()
+      ..sort((a, b) => _millis(b.data()['created_at']).compareTo(_millis(a.data()['created_at'])));
+    return docs.map((d) => _notifFromDoc(d.id, d.data())).toList();
   }
 
   Future<void> insertNotification(String uid, AppNotification n) async {
-    final db = await database;
-    await db.insert(
-      'notifications',
-      {
-        'id': n.id, 'uid': uid, 'title': n.title, 'body': n.body,
-        'time_ago': n.timeAgo, 'type': _notifTypeStr(n.type),
-        'action_label': n.actionLabel, 'is_read': n.isRead ? 1 : 0,
-        'created_at': DateTime.now().millisecondsSinceEpoch,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _notifs.doc(_ownedId(uid, n.id)).set({
+      'uid': uid, ..._notifFields(n),
+      'created_at': FieldValue.serverTimestamp(),
+    });
   }
 
   Future<void> updateNotification(String uid, AppNotification n) async {
-    final db = await database;
-    await db.update(
-      'notifications',
-      {
-        'title': n.title, 'body': n.body, 'time_ago': n.timeAgo,
-        'type': _notifTypeStr(n.type), 'action_label': n.actionLabel,
-        'is_read': n.isRead ? 1 : 0,
-      },
-      where: 'id = ? AND uid = ?',
-      whereArgs: [n.id, uid],
-    );
+    await _notifs.doc(n.id).update(_notifFields(n));
   }
 
   Future<void> markNotificationRead(String uid, String notifId) async {
-    final db = await database;
-    await db.update('notifications', {'is_read': 1},
-        where: 'id = ? AND uid = ?', whereArgs: [notifId, uid]);
+    await _notifs.doc(notifId).update({'is_read': true});
   }
 
   Future<void> markAllNotificationsRead(String uid) async {
-    final db = await database;
-    await db.update('notifications', {'is_read': 1},
-        where: 'uid = ? AND is_read = 0', whereArgs: [uid]);
+    final snap = await _notifs
+        .where('uid', isEqualTo: uid)
+        .where('is_read', isEqualTo: false)
+        .get();
+    final batch = _fs.batch();
+    for (final d in snap.docs) {
+      batch.update(d.reference, {'is_read': true});
+    }
+    await batch.commit();
   }
 
   Future<void> deleteNotification(String uid, String notifId) async {
-    final db = await database;
-    await db.delete('notifications',
-        where: 'id = ? AND uid = ?', whereArgs: [notifId, uid]);
+    await _notifs.doc(notifId).delete();
   }
 
   // ─── Seed Default Data ────────────────────────────────────────────────────
 
-  /// Called on first login — populates the DB with sample academic data
+  /// Called on login — gives a new student sample academic data.
+  /// IDs are prefixed with the uid so every student gets their own rows.
   Future<void> seedData(String uid, String email) async {
-    final db = await database;
+    final existing = await _courses.where('uid', isEqualTo: uid).limit(1).get();
+    if (existing.docs.isNotEmpty) return;
 
-    // Check if already seeded
-    final existing = await db.query('courses',
-        where: 'uid = ?', whereArgs: [uid], limit: 1);
-    if (existing.isNotEmpty) return;
+    final batch = _fs.batch();
 
-    // Profile
-    await db.insert('student_profile', {
-      'uid': uid, 'name': 'Alex Johnson', 'email': email,
-      'student_id': 'STU-2024-001', 'major': 'Computer Science',
-      'year': 'Junior', 'phone': '+1 (555) 123-4567',
-      'address': '123 Campus Drive, Dorm A, Room 204',
-      'enroll_status': 'Full-time', 'start_date': 'Fall 2023',
-      'graduation': 'Spring 2027', 'gpa': 3.75,
-    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    final profile = await _profiles.doc(uid).get();
+    if (!profile.exists) {
+      batch.set(_profiles.doc(uid), {
+        'uid': uid, 'name': 'Alex Johnson', 'email': email,
+        'student_id': 'STU-2024-001', 'major': 'Computer Science',
+        'year': 'Junior', 'phone': '+1 (555) 123-4567',
+        'address': '123 Campus Drive, Dorm A, Room 204',
+        'enroll_status': 'Full-time', 'start_date': 'Fall 2023',
+        'graduation': 'Spring 2027', 'gpa': 3.75,
+      });
+    }
 
-    // Courses
-    final courses = [
+    const courses = [
       {'id': 'cs201', 'code': 'CS 201', 'name': 'Data Structures',
        'instructor': 'Dr. Smith', 'time': '9:00 AM - 10:30 AM',
        'location': 'Tech Building, Room 204', 'days': 'Mon, Wed, Fri',
@@ -408,182 +238,206 @@ class DatabaseService {
        'location': 'Tech Building, Room 150', 'days': 'Mon, Wed, Fri',
        'credits': 3, 'color_hex': '#EF4444'},
     ];
-
     for (final c in courses) {
-      await db.insert('courses', {...c, 'uid': uid},
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      final data = Map<String, dynamic>.of(c)..remove('id');
+      batch.set(_courses.doc('${uid}_${c['id']}'), {...data, 'uid': uid});
     }
 
-    // Assignments
-    final assignments = {
+    const assignments = {
       'cs201': [
-        {'id': 'cs201_a1', 'name': 'Assignment 1', 'weight': 0.15, 'score': 95, 'total': 100},
-        {'id': 'cs201_a2', 'name': 'Assignment 2', 'weight': 0.15, 'score': 88, 'total': 100},
-        {'id': 'cs201_mid', 'name': 'Midterm Exam', 'weight': 0.30, 'score': 90, 'total': 100},
-        {'id': 'cs201_fin', 'name': 'Final Project', 'weight': 0.40, 'score': 94, 'total': 100},
+        {'id': 'a1', 'name': 'Assignment 1', 'weight': 0.15, 'score': 95, 'total': 100},
+        {'id': 'a2', 'name': 'Assignment 2', 'weight': 0.15, 'score': 88, 'total': 100},
+        {'id': 'mid', 'name': 'Midterm Exam', 'weight': 0.30, 'score': 90, 'total': 100},
+        {'id': 'fin', 'name': 'Final Project', 'weight': 0.40, 'score': 94, 'total': 100},
       ],
       'cs305': [
-        {'id': 'cs305_l1', 'name': 'Lab 1', 'weight': 0.20, 'score': 88, 'total': 100},
-        {'id': 'cs305_q1', 'name': 'Quiz 1', 'weight': 0.15, 'score': 85, 'total': 100},
-        {'id': 'cs305_mid', 'name': 'Midterm', 'weight': 0.30, 'score': 82, 'total': 100},
-        {'id': 'cs305_fin', 'name': 'Final Exam', 'weight': 0.35, 'score': 78, 'total': 100},
+        {'id': 'l1', 'name': 'Lab 1', 'weight': 0.20, 'score': 88, 'total': 100},
+        {'id': 'q1', 'name': 'Quiz 1', 'weight': 0.15, 'score': 85, 'total': 100},
+        {'id': 'mid', 'name': 'Midterm', 'weight': 0.30, 'score': 82, 'total': 100},
+        {'id': 'fin', 'name': 'Final Exam', 'weight': 0.35, 'score': 78, 'total': 100},
       ],
       'cs340': [
-        {'id': 'cs340_p1', 'name': 'Project 1', 'weight': 0.25, 'score': 90, 'total': 100},
-        {'id': 'cs340_p2', 'name': 'Project 2', 'weight': 0.25, 'score': 82, 'total': 100},
-        {'id': 'cs340_mid', 'name': 'Midterm', 'weight': 0.25, 'score': 79, 'total': 100},
-        {'id': 'cs340_fin', 'name': 'Final Project', 'weight': 0.25, 'score': 85, 'total': 100},
+        {'id': 'p1', 'name': 'Project 1', 'weight': 0.25, 'score': 90, 'total': 100},
+        {'id': 'p2', 'name': 'Project 2', 'weight': 0.25, 'score': 82, 'total': 100},
+        {'id': 'mid', 'name': 'Midterm', 'weight': 0.25, 'score': 79, 'total': 100},
+        {'id': 'fin', 'name': 'Final Project', 'weight': 0.25, 'score': 85, 'total': 100},
       ],
       'cs401': [
-        {'id': 'cs401_s1', 'name': 'Sprint 1', 'weight': 0.20, 'score': 88, 'total': 100},
-        {'id': 'cs401_s2', 'name': 'Sprint 2', 'weight': 0.20, 'score': 90, 'total': 100},
-        {'id': 'cs401_dd', 'name': 'Design Doc', 'weight': 0.30, 'score': 85, 'total': 100},
-        {'id': 'cs401_fs', 'name': 'Final Sprint', 'weight': 0.30, 'score': 92, 'total': 100},
+        {'id': 's1', 'name': 'Sprint 1', 'weight': 0.20, 'score': 88, 'total': 100},
+        {'id': 's2', 'name': 'Sprint 2', 'weight': 0.20, 'score': 90, 'total': 100},
+        {'id': 'dd', 'name': 'Design Doc', 'weight': 0.30, 'score': 85, 'total': 100},
+        {'id': 'fs', 'name': 'Final Sprint', 'weight': 0.30, 'score': 92, 'total': 100},
       ],
       'cs350': [
-        {'id': 'cs350_l1', 'name': 'Lab 1', 'weight': 0.20, 'score': 80, 'total': 100},
-        {'id': 'cs350_l2', 'name': 'Lab 2', 'weight': 0.20, 'score': 75, 'total': 100},
-        {'id': 'cs350_mid', 'name': 'Midterm', 'weight': 0.30, 'score': 72, 'total': 100},
-        {'id': 'cs350_fin', 'name': 'Final Exam', 'weight': 0.30, 'score': 78, 'total': 100},
+        {'id': 'l1', 'name': 'Lab 1', 'weight': 0.20, 'score': 80, 'total': 100},
+        {'id': 'l2', 'name': 'Lab 2', 'weight': 0.20, 'score': 75, 'total': 100},
+        {'id': 'mid', 'name': 'Midterm', 'weight': 0.30, 'score': 72, 'total': 100},
+        {'id': 'fin', 'name': 'Final Exam', 'weight': 0.30, 'score': 78, 'total': 100},
       ],
     };
-
-    for (final courseId in assignments.keys) {
-      for (final a in assignments[courseId]!) {
-        await db.insert('assignments', {...a, 'uid': uid, 'course_id': courseId},
-            conflictAlgorithm: ConflictAlgorithm.ignore);
+    for (final entry in assignments.entries) {
+      final courseId = '${uid}_${entry.key}';
+      for (final a in entry.value) {
+        final data = Map<String, dynamic>.of(a)..remove('id');
+        batch.set(_assignments.doc('${courseId}_${a['id']}'),
+            {...data, 'uid': uid, 'course_id': courseId});
       }
     }
 
-    // Calendar events
     final now = DateTime.now();
+    DateTime inDays(int d) => DateTime(now.year, now.month, now.day + d);
     final events = [
       {'id': 'ev1', 'title': 'Data Structures Midterm', 'course_code': 'CS 201',
-       'time': '9:00 AM', 'date': DateTime(now.year, now.month, now.day + 4).millisecondsSinceEpoch, 'type': 'exam'},
+       'time': '9:00 AM', 'date': inDays(4), 'type': 'exam'},
       {'id': 'ev2', 'title': 'Web Development Project Due', 'course_code': 'CS 340',
-       'time': '11:59 PM', 'date': DateTime(now.year, now.month, now.day + 6).millisecondsSinceEpoch, 'type': 'assignment'},
+       'time': '11:59 PM', 'date': inDays(6), 'type': 'assignment'},
       {'id': 'ev3', 'title': 'Spring Career Fair', 'course_code': '',
-       'time': '10:00 AM', 'date': DateTime(now.year, now.month, now.day + 8).millisecondsSinceEpoch, 'type': 'event'},
+       'time': '10:00 AM', 'date': inDays(8), 'type': 'event'},
       {'id': 'ev4', 'title': 'DB Systems Quiz', 'course_code': 'CS 305',
-       'time': '11:00 AM', 'date': DateTime(now.year, now.month, now.day + 3).millisecondsSinceEpoch, 'type': 'exam'},
+       'time': '11:00 AM', 'date': inDays(3), 'type': 'exam'},
       {'id': 'ev5', 'title': 'Software Eng. Sprint Due', 'course_code': 'CS 401',
-       'time': '5:30 PM', 'date': DateTime(now.year, now.month, now.day + 10).millisecondsSinceEpoch, 'type': 'assignment'},
+       'time': '5:30 PM', 'date': inDays(10), 'type': 'assignment'},
     ];
-
     for (final e in events) {
-      await db.insert('calendar_events', {...e, 'uid': uid},
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      final data = Map<String, dynamic>.of(e)..remove('id');
+      data['date'] = Timestamp.fromDate(e['date'] as DateTime);
+      batch.set(_events.doc('${uid}_${e['id']}'), {...data, 'uid': uid});
     }
 
-    // Notifications
-    final notifs = [
+    const notifs = [
       {'id': 'n1', 'title': 'Grade Posted',
        'body': 'Your grade for CS 201 Assignment 2 has been posted: 88/100',
-       'time_ago': '2 hours ago', 'type': 'grade', 'action_label': 'Grades', 'is_read': 0},
+       'time_ago': '2 hours ago', 'type': 'grade', 'action_label': 'Grades', 'is_read': false},
       {'id': 'n2', 'title': 'Upcoming Deadline',
        'body': "Web Development Project is due in 3 days. Don't forget to submit!",
-       'time_ago': '5 hours ago', 'type': 'deadline', 'action_label': 'Assignments', 'is_read': 0},
+       'time_ago': '5 hours ago', 'type': 'deadline', 'action_label': 'Assignments', 'is_read': false},
       {'id': 'n3', 'title': 'Class Cancelled',
        'body': 'CS 350 class has been cancelled. Check calendar for makeup date.',
-       'time_ago': '1 day ago', 'type': 'cancelled', 'action_label': 'Schedule', 'is_read': 0},
+       'time_ago': '1 day ago', 'type': 'cancelled', 'action_label': 'Schedule', 'is_read': false},
       {'id': 'n4', 'title': 'Registration Reminder',
        'body': 'Fall 2026 course registration opens on April 20.',
-       'time_ago': '1 day ago', 'type': 'info', 'action_label': 'Registration', 'is_read': 1},
+       'time_ago': '1 day ago', 'type': 'info', 'action_label': 'Registration', 'is_read': true},
       {'id': 'n5', 'title': 'New Announcement',
        'body': 'Prof. Johnson posted a new announcement in CS 305.',
-       'time_ago': '2 days ago', 'type': 'info', 'action_label': 'Courses', 'is_read': 1},
+       'time_ago': '2 days ago', 'type': 'info', 'action_label': 'Courses', 'is_read': true},
     ];
-
-    final ts = DateTime.now().millisecondsSinceEpoch;
     for (final n in notifs) {
-      await db.insert('notifications', {...n, 'uid': uid, 'created_at': ts},
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      final data = Map<String, dynamic>.of(n)..remove('id');
+      batch.set(_notifs.doc('${uid}_${n['id']}'),
+          {...data, 'uid': uid, 'created_at': FieldValue.serverTimestamp()});
     }
+
+    await batch.commit();
   }
 
-  // ─── Delete All User Data ─────────────────────────────────────────────────
+  // ─── Professor Queries ────────────────────────────────────────────────────
+  // Courses are stored per student, so a professor's "course" is every
+  // student's course document with the same code taught by that instructor.
 
-  Future<void> clearUserData(String uid) async {
-    final db = await database;
-    for (final table in ['student_profile', 'courses', 'assignments',
-        'calendar_events', 'notifications']) {
-      await db.delete(table, where: 'uid = ?', whereArgs: [uid]);
+  Future<List<TaughtCourse>> getTaughtCourses(String instructor) async {
+    final snap = await _courses.where('instructor', isEqualTo: instructor).get();
+
+    final byCode = <String, List<CourseEnrollment>>{};
+    final profileCache = <String, StudentProfile?>{};
+    for (final d in snap.docs) {
+      final uid = d.data()['uid'] as String;
+      final course = _courseFromDoc(d.id, d.data());
+      course.assignments = await getAssignments(uid, course.id);
+      final profile = profileCache.containsKey(uid)
+          ? profileCache[uid]
+          : (profileCache[uid] = await getProfile(uid));
+      byCode.putIfAbsent(course.code, () => []).add(CourseEnrollment(
+        uid: uid,
+        studentName: profile?.name ?? 'Unknown student',
+        studentId: profile?.studentId ?? '',
+        course: course,
+      ));
     }
+
+    final codes = byCode.keys.toList()..sort();
+    return [
+      for (final code in codes)
+        () {
+          final students = byCode[code]!..sort((a, b) => a.studentName.compareTo(b.studentName));
+          final first = students.first.course;
+          return TaughtCourse(
+            code: first.code, name: first.name, time: first.time,
+            location: first.location, days: first.days,
+            colorHex: first.colorHex, students: students,
+          );
+        }(),
+    ];
   }
 
-  // ─── Row Mappers ──────────────────────────────────────────────────────────
+  // ─── Field Mappers ────────────────────────────────────────────────────────
 
-  StudentProfile _profileFromRow(Map<String, dynamic> r) => StudentProfile(
-        uid: r['uid'], name: r['name'], email: r['email'],
+  Map<String, dynamic> _courseFields(Course c) => {
+        'code': c.code, 'name': c.name, 'instructor': c.instructor,
+        'time': c.time, 'location': c.location, 'days': c.days,
+        'credits': c.credits, 'color_hex': c.colorHex,
+      };
+
+  Map<String, dynamic> _eventFields(CalendarEvent e) => {
+        'title': e.title, 'course_code': e.courseCode, 'time': e.time,
+        'date': Timestamp.fromDate(e.date), 'type': e.type.name,
+      };
+
+  Map<String, dynamic> _notifFields(AppNotification n) => {
+        'title': n.title, 'body': n.body, 'time_ago': n.timeAgo,
+        'type': n.type.name, 'action_label': n.actionLabel, 'is_read': n.isRead,
+      };
+
+  StudentProfile _profileFromDoc(String id, Map<String, dynamic> r) => StudentProfile(
+        uid: id, name: r['name'] ?? '', email: r['email'] ?? '',
         studentId: r['student_id'] ?? '', major: r['major'] ?? '',
         year: r['year'] ?? '', phone: r['phone'] ?? '',
         address: r['address'] ?? '', enrollmentStatus: r['enroll_status'] ?? '',
         startDate: r['start_date'] ?? '', expectedGraduation: r['graduation'] ?? '',
-        gpa: (r['gpa'] ?? 0.0).toDouble(),
+        gpa: (r['gpa'] as num? ?? 0).toDouble(),
       );
 
-  Course _courseFromRow(Map<String, dynamic> r) => Course(
-        id: r['id'], code: r['code'], name: r['name'],
+  Course _courseFromDoc(String id, Map<String, dynamic> r) => Course(
+        id: id, code: r['code'] ?? '', name: r['name'] ?? '',
         instructor: r['instructor'] ?? '', time: r['time'] ?? '',
         location: r['location'] ?? '', days: r['days'] ?? '',
-        credits: r['credits'] ?? 3, colorHex: r['color_hex'] ?? '#4F8EF7',
+        credits: (r['credits'] as num? ?? 3).toInt(),
+        colorHex: r['color_hex'] ?? '#4F8EF7',
       );
 
-  Assignment _assignmentFromRow(Map<String, dynamic> r) => Assignment(
-        id: r['id'], name: r['name'],
-        weight: (r['weight'] ?? 0.0).toDouble(),
-        score: r['score'] ?? 0, total: r['total'] ?? 100,
+  Assignment _assignmentFromDoc(String id, Map<String, dynamic> r) => Assignment(
+        id: id, name: r['name'] ?? '',
+        weight: (r['weight'] as num? ?? 0).toDouble(),
+        score: (r['score'] as num? ?? 0).toInt(),
+        total: (r['total'] as num? ?? 100).toInt(),
       );
 
-  CalendarEvent _eventFromRow(Map<String, dynamic> r) => CalendarEvent(
-        id: r['id'], title: r['title'],
-        courseCode: r['course_code'] ?? '',
-        time: r['time'] ?? '',
-        date: DateTime.fromMillisecondsSinceEpoch(r['date']),
-        type: _parseEventType(r['type'] ?? 'event'),
+  CalendarEvent _eventFromDoc(String id, Map<String, dynamic> r) => CalendarEvent(
+        id: id, title: r['title'] ?? '',
+        courseCode: r['course_code'] ?? '', time: r['time'] ?? '',
+        date: _toDate(r['date']),
+        type: EventType.values.asNameMap()[r['type']] ?? EventType.event,
       );
 
-  AppNotification _notifFromRow(Map<String, dynamic> r) => AppNotification(
-        id: r['id'], title: r['title'], body: r['body'],
+  AppNotification _notifFromDoc(String id, Map<String, dynamic> r) => AppNotification(
+        id: id, title: r['title'] ?? '', body: r['body'] ?? '',
         timeAgo: r['time_ago'] ?? '',
-        type: _parseNotifType(r['type'] ?? 'info'),
+        type: NotificationType.values.asNameMap()[r['type']] ?? NotificationType.info,
         actionLabel: r['action_label'] ?? '',
-        isRead: r['is_read'] == 1,
+        isRead: r['is_read'] == true,
       );
 
-  EventType _parseEventType(String t) {
-    switch (t) {
-      case 'exam':       return EventType.exam;
-      case 'assignment': return EventType.assignment;
-      case 'holiday':    return EventType.holiday;
-      default:           return EventType.event;
-    }
+  // Dates may be Timestamps (normal) or ints (if typed by hand in the console).
+  static DateTime _toDate(dynamic v) {
+    if (v is Timestamp) return v.toDate();
+    if (v is num) return DateTime.fromMillisecondsSinceEpoch(v.toInt());
+    return DateTime.now();
   }
 
-  String _eventTypeStr(EventType t) {
-    switch (t) {
-      case EventType.exam:       return 'exam';
-      case EventType.assignment: return 'assignment';
-      case EventType.holiday:    return 'holiday';
-      default:                   return 'event';
-    }
-  }
-
-  NotificationType _parseNotifType(String t) {
-    switch (t) {
-      case 'grade':     return NotificationType.grade;
-      case 'deadline':  return NotificationType.deadline;
-      case 'cancelled': return NotificationType.cancelled;
-      default:          return NotificationType.info;
-    }
-  }
-
-  String _notifTypeStr(NotificationType t) {
-    switch (t) {
-      case NotificationType.grade:     return 'grade';
-      case NotificationType.deadline:  return 'deadline';
-      case NotificationType.cancelled: return 'cancelled';
-      default:                         return 'info';
-    }
+  // A just-written serverTimestamp reads back as null locally until synced;
+  // treat it as "now" so new notifications sort to the top.
+  static int _millis(dynamic v) {
+    if (v is Timestamp) return v.millisecondsSinceEpoch;
+    if (v is num) return v.toInt();
+    return DateTime.now().millisecondsSinceEpoch;
   }
 }

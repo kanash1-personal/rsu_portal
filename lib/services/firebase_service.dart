@@ -1,5 +1,5 @@
 // lib/services/firebase_service.dart
-// Firebase Auth only — all data is stored in SQLite via DatabaseService.
+// Firebase Auth only — all data is stored in Cloud Firestore via DatabaseService.
 
 import 'package:firebase_auth/firebase_auth.dart';
 

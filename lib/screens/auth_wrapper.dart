@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../providers/app_provider.dart';
 import 'login_screen.dart';
 import 'main_nav.dart';
+import 'professor_screen.dart';
 
 /// Listens to auth state and shows login or main app accordingly
 class AuthWrapper extends StatelessWidget {
@@ -14,7 +15,7 @@ class AuthWrapper extends StatelessWidget {
     final provider = context.watch<AppProvider>();
 
     if (provider.isLoggedIn) {
-      return const MainNav();
+      return provider.isProfessor ? const ProfessorHomeScreen() : const MainNav();
     }
     return const LoginScreen();
   }

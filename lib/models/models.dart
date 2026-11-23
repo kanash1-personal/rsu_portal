@@ -1,5 +1,5 @@
 // lib/models/models.dart
-// Pure Dart models — no Firebase imports needed (data comes from SQLite).
+// Pure Dart models — no Firebase imports needed (DatabaseService maps Firestore docs).
 
 // ─── Student Profile ──────────────────────────────────────────────────────
 
@@ -55,6 +55,46 @@ class Course {
     required this.days, required this.credits, required this.colorHex,
     this.assignments = const [],
   });
+
+  /// Weighted course score in 0..1 (sum of percentage × weight).
+  double get weightedScore =>
+      assignments.fold(0.0, (s, a) => s + a.percentage * a.weight);
+}
+
+// ─── Professor view ───────────────────────────────────────────────────────
+
+/// One student's copy of a course (courses/assignments are stored per student).
+class CourseEnrollment {
+  final String uid;
+  final String studentName;
+  final String studentId;
+  final Course course;
+
+  const CourseEnrollment({
+    required this.uid, required this.studentName,
+    required this.studentId, required this.course,
+  });
+}
+
+/// A course a professor teaches, aggregated across every enrolled student.
+class TaughtCourse {
+  final String code;
+  final String name;
+  final String time;
+  final String location;
+  final String days;
+  final String colorHex;
+  final List<CourseEnrollment> students;
+
+  const TaughtCourse({
+    required this.code, required this.name, required this.time,
+    required this.location, required this.days, required this.colorHex,
+    required this.students,
+  });
+
+  double get classAverage => students.isEmpty
+      ? 0.0
+      : students.fold(0.0, (s, e) => s + e.course.weightedScore) / students.length;
 }
 
 // ─── Assignment ───────────────────────────────────────────────────────────

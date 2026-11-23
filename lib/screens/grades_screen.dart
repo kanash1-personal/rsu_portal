@@ -112,7 +112,7 @@ class _CourseGradeCardState extends State<_CourseGradeCard> {
 
   double get _weightedScore {
     if (widget.course.assignments.isEmpty) return 0;
-    return widget.course.assignments.fold(0.0, (s, a) => s + a.percentage * a.weight);
+    return widget.course.weightedScore;
   }
 
   String get _grade => context.read<AppProvider>().gradeFromScore(_weightedScore);

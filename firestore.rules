@@ -1,0 +1,64 @@
+rules_version = '2';
+
+// Security rules for the RSU Portal Firestore database.
+// Paste into Firebase Console → Firestore Database → Rules → Publish.
+//
+// Roles are decided by sign-in email. Keep these lists in sync with
+// _adminEmails / _professors in lib/providers/app_provider.dart.
+//   student   — any other signed-in user; only sees/edits their own documents
+//   professor — reads all students' data, grades assignments, sends notifications
+//   admin     — full read/write on everything
+//
+// Every document (except profiles, whose id is the uid) carries a `uid`
+// field naming the student it belongs to.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn()    { return request.auth != null; }
+    function email()       { return request.auth.token.email.lower(); }
+    function isAdmin()     { return signedIn() && email() in ['admin@email.com']; }
+    function isProfessor() { return signedIn() && email() in ['prof@email.com']; }
+
+    // The doc already belongs to the caller / the new doc is written for the caller.
+    function ownsExisting() { return signedIn() && resource.data.uid == request.auth.uid; }
+    function ownsNew()      { return signedIn() && request.resource.data.uid == request.auth.uid; }
+    // An update may not move a doc to another student.
+    function keepsOwner()   { return request.resource.data.uid == resource.data.uid; }
+
+    match /profiles/{uid} {
+      allow read:           if signedIn() && (request.auth.uid == uid || isProfessor() || isAdmin());
+      allow create, update: if isAdmin()
+                            || (signedIn() && request.auth.uid == uid && request.resource.data.uid == uid);
+      allow delete:         if isAdmin();
+    }
+
+    match /courses/{id} {
+      allow read:   if ownsExisting() || isProfessor() || isAdmin();
+      allow create: if ownsNew() || isAdmin();
+      allow update: if (ownsExisting() && keepsOwner()) || isAdmin();
+      allow delete: if ownsExisting() || isAdmin();
+    }
+
+    match /assignments/{id} {
+      allow read:   if ownsExisting() || isProfessor() || isAdmin();
+      allow create: if ownsNew() || isProfessor() || isAdmin();
+      allow update: if ((ownsExisting() || isProfessor()) && keepsOwner()) || isAdmin();
+      allow delete: if ownsExisting() || isAdmin();
+    }
+
+    match /calendar_events/{id} {
+      allow read, delete: if ownsExisting() || isAdmin();
+      allow create:       if ownsNew() || isAdmin();
+      allow update:       if (ownsExisting() && keepsOwner()) || isAdmin();
+    }
+
+    match /notifications/{id} {
+      allow read, delete: if ownsExisting() || isAdmin();
+      allow create:       if ownsNew() || isProfessor() || isAdmin();
+      allow update:       if (ownsExisting() && keepsOwner()) || isAdmin();
+    }
+
+    // Anything not matched above is denied.
+  }
+}

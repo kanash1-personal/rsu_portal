@@ -1,5 +1,5 @@
 // lib/providers/app_provider.dart
-// Auth via Firebase. All data (courses, grades, events, notifications) via SQLite.
+// Auth via Firebase. All data (courses, grades, events, notifications) via Cloud Firestore.
 
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -20,9 +20,19 @@ class AppProvider extends ChangeNotifier {
   // Accounts allowed into the Admin panel (Profile → Quick Actions, or the
   // "Sign in as Admin" checkbox on the login screen).
   // Edit this list to grant/revoke admin access.
-  static const List<String> _adminEmails = ['admin@rsu.edu'];
-  bool get isAdmin =>
-      _user?.email != null && _adminEmails.contains(_user!.email);
+  static const List<String> _adminEmails = ['admin@email.com'];
+
+  // Professor accounts → the instructor name used on their courses
+  // (must match the `instructor` column, e.g. 'Dr. Smith' teaches CS 201).
+  // Professors get their own portal (ProfessorHomeScreen) instead of MainNav.
+  static const Map<String, String> _professors = {
+    'prof@email.com': 'Dr. Smith',
+  };
+
+  String get _email => (_user?.email ?? '').toLowerCase();
+  bool get isAdmin => _adminEmails.contains(_email);
+  bool get isProfessor => _professors.containsKey(_email);
+  String? get professorName => _professors[_email];
 
   // One-shot flag set by LoginScreen when "Sign in as Admin" is checked;
   // consumed by MainNav right after login to jump straight to AdminScreen.
@@ -31,7 +41,7 @@ class AppProvider extends ChangeNotifier {
   void requestAdminEntry() => _pendingAdminEntry = true;
   void clearPendingAdminEntry() => _pendingAdminEntry = false;
 
-  // ─── Data (from SQLite) ───────────────────────────────────────────────────
+  // ─── Data (from Firestore) ────────────────────────────────────────────────
   StudentProfile? _profile;
   List<Course> _courses = [];
   List<CalendarEvent> _events = [];
@@ -107,7 +117,7 @@ class AppProvider extends ChangeNotifier {
     try {
       final cred = await _auth.signIn(email, password);
       _user = cred.user;
-      if (_user != null) {
+      if (_user != null && !isProfessor) {
         await _db.seedData(_user!.uid, _user!.email ?? email);
         await _loadAllData(_user!.uid, _user!.email ?? email);
       }
@@ -244,6 +254,51 @@ class AppProvider extends ChangeNotifier {
     if (_user == null) return;
     await _db.deleteNotification(_user!.uid, id);
     await _refreshNotifications();
+  }
+
+  // ─── Professor ────────────────────────────────────────────────────────────
+  // These act on *students'* rows (by their uid), not the signed-in user's.
+
+  Future<List<TaughtCourse>> loadTaughtCourses() async {
+    final name = professorName;
+    if (name == null) return [];
+    return _db.getTaughtCourses(name);
+  }
+
+  /// Updates one student's score and notifies that student.
+  Future<void> gradeAssignment(CourseEnrollment e, Assignment a) async {
+    if (!isProfessor) return;
+    await _db.updateAssignment(e.uid, e.course.id, a);
+    await _db.insertNotification(e.uid, AppNotification(
+      id: '${e.uid}_grade_${DateTime.now().microsecondsSinceEpoch}',
+      title: 'Grade Posted',
+      body: 'Your grade for ${e.course.code} ${a.name} has been posted: ${a.score}/${a.total}',
+      timeAgo: 'Just now', type: NotificationType.grade, actionLabel: 'Grades',
+    ));
+  }
+
+  /// Adds a new assessment (score 0) to every enrolled student's copy of the course.
+  Future<void> addAssessment(TaughtCourse c, String name, double weight, int total) async {
+    if (!isProfessor) return;
+    final ts = DateTime.now().microsecondsSinceEpoch;
+    for (final e in c.students) {
+      await _db.insertAssignment(e.uid, e.course.id, Assignment(
+        id: '${e.uid}_${e.course.id}_$ts', name: name,
+        weight: weight, score: 0, total: total,
+      ));
+    }
+  }
+
+  /// Sends an announcement notification to every enrolled student.
+  Future<void> postAnnouncement(TaughtCourse c, String title, String body) async {
+    if (!isProfessor) return;
+    final ts = DateTime.now().microsecondsSinceEpoch;
+    for (final e in c.students) {
+      await _db.insertNotification(e.uid, AppNotification(
+        id: '${e.uid}_ann_$ts', title: '${c.code}: $title', body: body,
+        timeAgo: 'Just now', type: NotificationType.info, actionLabel: 'Courses',
+      ));
+    }
   }
 
   // ─── Data Loading ─────────────────────────────────────────────────────────
